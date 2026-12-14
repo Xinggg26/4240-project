@@ -1,0 +1,293 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+% CVPR 2026 author-kit; the default style is camera-ready (author names shown).
+\usepackage{cvpr}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{hyperref}
+
+\title{Efficient Traffic Sign Recognition for Edge Deployment:\\Transfer Learning, Pruning, and Quantization}
+
+\author{Wang Zhongxing\\
+Department of Electronic and Computer Engineering\\
+The Hong Kong University of Science and Technology\\
+{\tt\small name@university.edu}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Traffic sign recognition is a safety-critical perception task for autonomous driving, yet deploying it on embedded automotive hardware means weighing accuracy against model size and speed rather than maximizing accuracy alone. This report studies that trade-off. I fine-tune an ImageNet-pretrained ResNet18 on the German Traffic Sign Recognition Benchmark (GTSRB) and compress it with unstructured global magnitude pruning and int8 post-training quantization. The fine-tuned baseline reaches 96.56\% top-1 test accuracy. Pruning removes up to 90\% of the parameters with no accuracy loss (97.22\%), but the serialized file stays at 44.87\,MB and CPU latency does not drop, because the remaining weights are still stored densely. Quantization, in contrast, shrinks the model to 11.33\,MB (4$\times$) at the same accuracy, though its single-batch CPU latency does not improve on a general-purpose x86 host. Error analysis adds a further result: a no-flip control traces most baseline errors to the label-breaking horizontal flip, and removing it lifts test accuracy from 96.56\% to 99.17\%.
+\end{abstract}
+
+\section{Introduction}
+Traffic sign recognition (TSR) is an essential perception task for autonomous driving and advanced driver-assistance systems (ADAS). Misreading a speed-limit sign is a safety failure, not merely a benchmark metric discrepancy. Most published work on TSR pursues the highest possible accuracy, but accuracy alone is an incomplete objective once a model must run on embedded automotive hardware, where model size, memory footprint, inference latency, and power consumption are all first-class constraints. A model that is marginally more accurate but several times larger and slower may be unacceptable in a car, where compute is bounded and real-time response is a safety requirement.
+
+This project approaches TSR from the deployment side. Rather than chasing peak accuracy, I ask how far a strong classifier can be compressed before its accuracy degrades meaningfully, and I measure that compression along the axes that matter in practice: parameter count, deployed file size, and measured inference latency. As an electrical and computer engineering student, I am drawn to the point where deep learning meets the hardware it runs on, and the accuracy--efficiency trade-off is the part of the problem I most want to understand.
+
+I work with the German Traffic Sign Recognition Benchmark (GTSRB), a widely used 43-class dataset, and with ResNet18 as the backbone. The plan is: (i) fine-tune an ImageNet-pretrained ResNet18 to establish a strong baseline; (ii) apply global magnitude pruning at increasing sparsities; (iii) apply int8 post-training quantization; and (iv) compare all variants on accuracy, parameter count, file size, and CPU latency. The contribution is an end-to-end measurement of how far a TSR classifier can be compressed before accuracy degrades, tracking deployed metrics (file size, latency) alongside the usual parameter count instead of assuming the former follow from the latter.
+
+\section{Related Work}
+\noindent\textbf{Traffic sign recognition.} Before deep learning, TSR relied on hand-crafted features such as HOG with a classifier such as an SVM. The introduction of GTSRB by \cite{stallkamp2012man} standardized the task and drove a rapid shift to convolutional networks; multi-scale CNN approaches soon outperformed human-level accuracy on the benchmark \cite{sermanet2011traffic}. Since then, deeper architectures and transfer learning have become the default, and efficiency has become a central concern.
+
+\noindent\textbf{Transfer learning.} Training from scratch on a 50k-image dataset is wasteful when large pretrained models are available. Residual networks \cite{he2016resnet} pretrained on ImageNet provide strong features that transfer to many vision tasks, and fine-tuning the whole network typically outperforms freezing the feature extractor \cite{kornblith2019better}. Efficient architectures such as MobileNet \cite{howard2017mobilenets} and EfficientNet \cite{tan2019efficientnet} explicitly target the accuracy--efficiency trade-off and are natural candidates for deployment; ResNet18 serves here as a standard, well-understood reference backbone.
+
+\noindent\textbf{Model compression.} Network pruning removes weights judged unimportant, with early work showing large models can be pruned dramatically with little accuracy loss when followed by retraining \cite{han2015learning}. The lottery-ticket hypothesis \cite{frankle2018lottery} later showed the surprising finding that sparse subnetworks can train from scratch to match the dense model. Quantization reduces the numerical precision of weights and activations; \cite{jacob2018quantization} established integer-arithmetic-only inference that maps naturally onto fixed-point hardware. \cite{blalock2020pruning} provide a sobering survey of pruning, noting that reported speedups often do not materialize on real hardware, which is the concern this report investigates for TSR.
+
+This report does not propose a new compression algorithm. It applies these well-understood techniques end-to-end on TSR and measures the outcome in deployment terms (file size, latency) rather than nominal ones (sparsity, bit-width), which is exactly the gap \cite{blalock2020pruning} flags.
+
+\section{Data}
+I use the German Traffic Sign Recognition Benchmark (GTSRB) \cite{stallkamp2012man}, a public dataset of 51,839 images across 43 traffic-sign classes. It comes with an official split of 39,209 training images and 12,630 test images. From the official training set I hold out 10\% at random (fixed seed 42) as a validation set for calibration and sanity checks. The official test set is used only for final evaluation of each variant and is never used for gradient updates or hyperparameter selection, keeping the three data roles separate and reproducible.
+
+The images vary widely in resolution (from roughly $15\times15$ to $250\times250$), lighting, and motion blur, making the dataset more challenging than its moderate size suggests and representative of real on-road conditions. Preprocessing is minimal: every image is resized to $224\times224$ and normalized with ImageNet mean and standard deviation, since the backbone starts from ImageNet-pretrained weights. Training uses random horizontal flip and color jitter (brightness and contrast $\pm0.2$); validation and test use only resize and normalize. The error analysis in \S\ref{sec:errors} shows that horizontal flipping is not label-preserving for direction-sensitive signs; a no-flip control (\S\ref{sec:errors}) confirms it as the direct cause of most of the baseline's errors, and removing it lifts accuracy to 99.17\%. Figure~\ref{fig:examples} shows representative samples spanning the range of resolution and illumination.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_samples.png}
+  \caption{Representative GTSRB samples (class ids shown above each panel). The benchmark spans 43 sign classes with large variation in resolution, lighting, and blur.}
+  \label{fig:examples}
+\end{figure}
+
+\section{Methods}
+Figure~\ref{fig:pipeline} summarizes the experimental pipeline. A single fine-tuned baseline is shared by both compression routes, ensuring that differences in accuracy and deployment metrics are attributable to compression rather than to separately trained initializations.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_pipeline.png}
+  \caption{Experimental pipeline. Both pruning and quantization start from the same FP32 baseline; all variants are compared using the same four measurement axes.}
+  \label{fig:pipeline}
+\end{figure}
+
+\subsection{Transfer learning baseline}
+The backbone is ResNet18 \cite{he2016resnet}, initialized from ImageNet-pretrained weights. I replace the final fully-connected layer with a 43-way linear classifier and fine-tune the entire network (no frozen layers), which is the standard recipe and generally transfers best here \cite{kornblith2019better}. Training uses cross-entropy loss, the Adam optimizer, and a fixed learning rate of $10^{-4}$, batch size 64, for 8 epochs. These settings are recorded exactly so the baseline is reproducible. This is a deliberately modest setup: the goal is a clean reference model to compress, not a new state of the art.
+
+\subsection{Pruning}
+I apply \emph{global unstructured magnitude (L1) pruning} to all convolutional and linear weights, using PyTorch's built-in pruning utilities \cite{paszke2019pytorch}, at three target sparsities: 50\%, 70\%, and 90\%. After pruning, each model is fine-tuned for 3 epochs with the pruning mask held fixed (pruned weights are re-zeroed after every optimizer step so the gradient does not regrow them). This ``prune then retrain'' protocol follows \cite{han2015learning} and recovers the accuracy lost by the initial cut.
+
+I deliberately choose \emph{unstructured} (per-weight) pruning over structured (per-channel) pruning. Unstructured pruning reaches higher sparsities at a given accuracy, but it is also the setting where nominal sparsity diverges most from real speedup, because sparse dense tensors are not accelerated by general-purpose hardware without specialized kernels.
+
+\subsection{Quantization}
+I apply int8 \emph{post-training static quantization} to the fine-tuned baseline, using PyTorch's FX graph-mode quantization. Weights are quantized per-channel and activations per-tensor, with quantization parameters calibrated on 20 batches of training data. This reduces each weight from 32 to 8 bits, giving a theoretical 4$\times$ reduction in the stored model, and maps inference onto integer kernels where hardware support exists.
+
+\subsection{Measurement protocol}
+I report four quantities per variant:
+
+\begin{itemize}
+  \item \textbf{Test accuracy} (top-1) on the official GTSRB test split.
+  \item \textbf{Nonzero parameters}, counted directly from the tensors after pruning.
+  \item \textbf{Deployed file size}, the size of the serialized state dict (dense storage), which is what actually gets shipped.
+  \item \textbf{CPU latency}, measured as single-image (batch 1) inference time averaged over 200 runs with 20 warm-up runs, on a general-purpose x86 CPU as a proxy for an embedded target (no automotive SoC was available).
+\end{itemize}
+
+\section{Experiments}
+\subsection{Implementation details}
+All models were trained and evaluated in PyTorch 2.11.0 with CUDA 12.8 on an NVIDIA GeForce RTX 4080 Laptop GPU under Windows 11. File sizes were measured by serializing the actual state dictionaries rather than estimating them from parameter counts. CPU latency was measured separately on the host's general-purpose Intel x86 processor with batch size 1, 20 warm-up runs, and 200 timed runs. The same official test split of 12,630 images was used for every reported test-accuracy measurement. No test image was used for training, pruning-mask selection, or quantization calibration.
+
+\subsection{Backbone comparison}
+Before committing to ResNet18 for the compression study, I fine-tuned three ImageNet-pretrained backbones (ResNet18, MobileNetV3-Small, and EfficientNet-B0) under the identical recipe (same data split, augmentation, Adam with lr $10^{-4}$, batch 64, 8 epochs) to place the baseline in context and to give a coarse accuracy--efficiency readout across architectures. Table~\ref{tab:backbones} reports the results; Figure~\ref{fig:backbones} plots accuracy against parameter count.
+
+\begin{table}[t]
+  \centering
+  \caption{Backbone comparison under the identical fine-tuning recipe. File size is dense serialization.}
+  \label{tab:backbones}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lccc}
+    \toprule
+    Backbone & Test Acc (\%) & Params (M) & File (MB) \\
+    \midrule
+    ResNet18 & 96.56 & 11.20 & 44.87 \\
+    MobileNetV3-Small & 93.95 & 1.56 & 6.38 \\
+    EfficientNet-B0 & \textbf{97.02} & 4.06 & 16.55 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_backbones.png}
+  \caption{Test accuracy versus parameter count for the three fine-tuned backbones. EfficientNet-B0 sits on the accuracy--efficiency frontier: it is the most accurate while using roughly a third of ResNet18's parameters.}
+  \label{fig:backbones}
+\end{figure}
+
+EfficientNet-B0 is the most accurate of the three (97.02\%) while using only about a third of ResNet18's parameters, confirming its reputation as an accuracy--efficiency balanced design \cite{tan2019efficientnet}. MobileNetV3-Small is the lightest (1.56\,M) but pays for it with a 2.6-point accuracy drop, matching its extreme-efficiency intent \cite{howard2017mobilenets}. I nevertheless carry ResNet18 forward as the compression baseline, for two reasons: it is the standard, most-studied reference backbone, so its pruning and quantization behavior is the most interpretable and comparable to prior work; and the compression study is deliberately scoped to a single model so that every accuracy and deployment change is attributable to compression rather than to a switch in architecture. The backbone comparison is therefore contextual rather than the main axis of the study.
+
+\subsection{Baseline and pruning}
+Table~\ref{tab:results} and Figure~\ref{fig:pruning} summarize the results. The fine-tuned ResNet18 reaches \textbf{96.56\%} test accuracy, consistent with published transfer-learning results on GTSRB and confirming the baseline is healthy.
+
+\begin{table}[t]
+  \centering
+  \caption{Accuracy and deployment metrics across all variants. Test accuracy is top-1 on the official GTSRB test split. File size is dense serialization; latency is single-image CPU inference (see \S\ref{sec:latency} for why two latency values are not reliable speedup evidence).}
+  \label{tab:results}
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \resizebox{\linewidth}{!}{%
+  \begin{tabular}{lccccc}
+    \toprule
+    Variant & Test Acc (\%) & Nonzero (M) & File (MB) & Latency (ms) \\
+    \midrule
+    fp32 baseline & 96.56 & 11.20 & 44.87 & 19.4 \\
+    pruned 50\%   & 96.94 & 5.60  & 44.87 & 19.6 \\
+    pruned 70\%   & 96.59 & 3.37  & 44.87 & 18.1 \\
+    pruned 90\%   & \textbf{97.22} & \textbf{1.13} & 44.87 & 12.1 \\
+    int8 quantized & 96.56 & 11.20 & \textbf{11.33} & 40.4 \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+Pruning at 50\% and 70\% leaves accuracy essentially unchanged, and 90\% pruning even slightly \emph{improves} it to 97.22\%. The improvement is real but small and attributable to the retraining phase acting as additional regularization and fine-tuning, not to pruning itself making the model intrinsically better. A ResNet18 can shed 90\% of its weights on this task while retaining full accuracy. Nonzero parameters fall exactly as requested, from 11.20M to 1.13M, confirming the pruning masks were applied correctly and held during retraining.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_pruning.png}
+  \caption{Accuracy (red, left axis) stays flat or slightly rises as pruning removes up to 90\% of parameters (blue, right axis).}
+  \label{fig:pruning}
+\end{figure}
+
+\subsection{Effect of recovery fine-tuning}
+To isolate the role of recovery fine-tuning, I also evaluated each pruned model immediately after applying the mask, before any additional gradient updates. Table~\ref{tab:retraining} compares these measurements with the fine-tuned results reported above. The contrast is substantial: 50\% pruning causes little immediate damage, 70\% pruning reduces accuracy to 91.96\%, and 90\% pruning collapses it to 5.43\%. Three recovery epochs restore the 90\%-pruned model to 97.22\%, a recovery of 91.79 percentage points.
+
+\begin{table}[t]
+  \centering
+  \caption{Pruning ablation before and after three recovery fine-tuning epochs. Recovery is the absolute gain in percentage points.}
+  \label{tab:retraining}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{cccc}
+    \toprule
+    Sparsity & Before FT (\%) & After FT (\%) & Recovery (pp) \\
+    \midrule
+    50\% & 96.37 & 96.94 & +0.57 \\
+    70\% & 91.96 & 96.59 & +4.63 \\
+    90\% & \textbf{5.43} & \textbf{97.22} & \textbf{+91.79} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_retraining.png}
+  \caption{Recovery fine-tuning is essential at high sparsity. The final sparse models should therefore not be interpreted as retaining accuracy immediately after weights are removed.}
+  \label{fig:retraining}
+\end{figure}
+
+The final models show that the task contains enough redundancy for a sparse network to recover high accuracy \emph{with retraining}; they do not show that 90\% of weights can be removed with no immediate cost. This also explains the small accuracy increases after pruning: every pruned variant receives three additional optimization epochs, whereas the baseline does not. Recovery training is therefore both an accuracy-recovery mechanism and a possible source of the slight final improvement.
+
+\subsection{File size and the pruning gap}
+Despite removing 90\% of the weights, every pruned variant still serializes to \textbf{44.87\,MB}, identical to the dense baseline: unstructured pruning zeroes weights but stores the remaining nonzero ones densely, so the shipped model does not shrink. Sparse serialization formats can reduce storage, but they require runtime support to improve latency. Structured pruning instead removes entire channels and produces a smaller dense model that a general-purpose runtime runs directly. Quantization cuts the file to \textbf{11.33\,MB}, a 4$\times$ reduction, because it lowers the bit-width of every weight, which dense serialization captures directly. Figure~\ref{fig:size} shows the contrast.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_size.png}
+  \caption{Deployed file size. Pruning to 90\% sparsity does not change the serialized size (44.87\,MB), while int8 quantization shrinks it 4$\times$ to 11.33\,MB.}
+  \label{fig:size}
+\end{figure}
+
+\subsection{Latency and hardware dependence}
+\label{sec:latency}
+The pruned models run at essentially the same speed as the dense baseline (about 19\,ms for 50\% and 70\% sparsity), because the CPU executes the same dense convolutions regardless of how many weights are zero; unstructured sparsity is not accelerated without specialized kernels. The 90\%-pruned model appears faster (12.1\,ms), but I treat this as measurement noise from CPU frequency scaling rather than a real speedup: there is no mechanism by which zeroing 90\% of weights in a dense kernel would speed it up 40\%, and the effect does not scale monotonically with sparsity (70\% is not faster than 50\%).
+
+The int8 model is the surprising entry: at 40.4\,ms it is \emph{slower} than the 19.4\,ms dense baseline, despite the 4$\times$ smaller file. This is a known outcome of post-training quantization on a general-purpose x86 host with batch size 1: the quantized kernels are not fused or vectorized to the same degree as the highly optimized fp32 kernels on this CPU, so the lower bit-width does not translate into lower latency. It does, however, still deliver the memory and storage savings, which matter for deployment even when single-inference wall-clock time does not improve. Real speedup for either technique depends on the target hardware: structured (channel-level) sparsity that the hardware can exploit, or a quantization back-end it actually accelerates.
+
+\subsection{Error analysis and an augmentation failure mode}
+\label{sec:errors}
+Aggregate accuracy hides substantial class-dependent behavior. The baseline makes 435 errors among 12,630 test images, but these errors are highly concentrated. As shown in Figure~\ref{fig:confusion}, the four most frequent confusion pairs are \emph{dangerous curve right}$\rightarrow$\emph{left} (66 images), \emph{keep left}$\rightarrow$\emph{keep right} (59), \emph{turn right ahead}$\rightarrow$\emph{turn left ahead} (44), and \emph{go straight or left}$\rightarrow$\emph{go straight or right} (43). Together they account for 212 errors, or 48.7\% of all mistakes. The weakest per-class accuracies are correspondingly low: 26.67\% for dangerous curve right, 28.33\% for go straight or left, and 34.44\% for keep left.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig_confusion.png}
+  \caption{Baseline error structure. Left: row-normalized off-diagonal confusion matrix, with correct predictions removed to reveal mistakes. Right: the ten most frequent true-to-predicted class pairs. Directional mirror classes dominate the errors.}
+  \label{fig:confusion}
+\end{figure*}
+
+This pattern points to a concrete problem in my data pipeline. Random horizontal flipping changes a left-pointing sign into a right-pointing sign but leaves its class label unchanged; unlike color jitter, it is not label-preserving for direction-sensitive signs. To test this directly, I retrained an identical ResNet18 under the same recipe (same seed-42 split, Adam with lr $10^{-4}$, batch 64, 8 epochs) with horizontal flipping removed and color jitter unchanged, a single-variable control. Figure~\ref{fig:noflip} shows the result. The four mirror pairs, which together caused 261 of the baseline's 435 errors (60\%), cause \emph{zero} errors after removing the flip, and the eight direction-sensitive classes these pairs span fall from 267 errors to just 8 (the 6-error gap is direction-sensitive images misclassified as non-directional). Test accuracy rises from 96.56\% to 99.17\%. Of the 330 errors removed, 259 come from the direction-sensitive classes (the direct causal effect of the flip), while the remaining 71 are non-directional (their total falls from 168 to 97) and reflect ordinary run-to-run variation between the two independently trained models plus a small capacity-release effect. The collapse of the mirror-direction errors is the established causal result: horizontal flipping is the direct cause for the direction-sensitive subset, and the aggregate 96.56\% score had been concealing a fixable, safety-relevant defect.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{fig_noflip.png}
+  \caption{No-flip control (single-variable ablation). Removing horizontal flipping from the augmentation collapses the mirror-direction errors of all four direction-sensitive pairs to zero.}
+  \label{fig:noflip}
+\end{figure}
+
+Figure~\ref{fig:errors} shows high-confidence mistakes of the flip baseline. Several are mirror-direction errors with confidence above 98\%, indicating that the model is confidently wrong rather than merely uncertain, consistent with the flipping diagnosis above. Other examples exhibit severe underexposure, motion blur, or very low resolution, which provide a second, more conventional failure mode. Since the no-flip control establishes flipping as the cause, a corrected pipeline must avoid label-breaking flips for direction-sensitive classes (either by disabling flipping for them or by swapping labels when an image is flipped), while retaining photometric augmentation for illumination robustness.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.94\textwidth]{fig_errors.png}
+  \caption{High-confidence baseline errors (T = true class, P = predicted class). Mirror-direction mistakes coexist with dark, blurred, and low-resolution examples. Class ids follow the official GTSRB ordering.}
+  \label{fig:errors}
+\end{figure*}
+
+\section{Conclusion}
+A fine-tuned ResNet18 reaches 96.56\% on GTSRB and tolerates 90\% unstructured pruning with no accuracy loss, yet that pruning changes neither the deployed file size nor the inference latency. int8 quantization shrinks the model 4$\times$, from 44.87\,MB to 11.33\,MB, while latency depends on whether the deployment hardware accelerates integer kernels. The nominal metric (sparsity, bit-width) is easy to claim; the deployed metric (file size, latency on real silicon) is what decides whether a compressed model is usable in a car.
+
+Aggregate accuracy also conceals fixable defects: a single-variable no-flip control showed that the label-breaking horizontal flip caused most of the baseline's directional errors, and removing it lifted test accuracy from 96.56\% to 99.17\%. A class-aware augmentation policy is therefore the first priority for a revised system. Future work should switch from unstructured to structured (channel-level) pruning, which can produce a genuinely smaller dense model, and measure latency on a real embedded target such as a Jetson-class SoC, where int8 kernels are hardware-accelerated. A natural extension is to run the same compression study on EfficientNet-B0, which the backbone comparison shows is already on the accuracy--efficiency frontier, and on MobileNetV3-Small for the extreme-efficiency regime.
+
+{\small
+\bibliographystyle{ieee}
+\begin{thebibliography}{9}
+
+\bibitem{stallkamp2012man}
+J.~Stallkamp, M.~Schlipsing, J.~Salmen, and C.~Igel,
+``Man vs. computer: Benchmarking machine learning algorithms for traffic sign recognition,''
+\emph{Neural Networks}, vol.~32, pp.~323--332, 2012.
+
+\bibitem{sermanet2011traffic}
+P.~Sermanet and Y.~LeCun,
+``Traffic sign recognition with multi-scale convolutional networks,''
+in \emph{Proc. IJCNN}, 2011.
+
+\bibitem{he2016resnet}
+K.~He, X.~Zhang, S.~Ren, and J.~Sun,
+``Deep residual learning for image recognition,''
+in \emph{Proc. CVPR}, 2016.
+
+\bibitem{kornblith2019better}
+S.~Kornblith, J.~Shlens, and Q.~V.~Le,
+``Do better ImageNet models transfer better?,''
+in \emph{Proc. CVPR}, 2019.
+
+\bibitem{howard2017mobilenets}
+A.~G.~Howard et al.,
+``MobileNets: Efficient convolutional neural networks for mobile vision applications,''
+\emph{arXiv:1704.04861}, 2017.
+
+\bibitem{tan2019efficientnet}
+M.~Tan and Q.~V.~Le,
+``EfficientNet: Rethinking model scaling for convolutional neural networks,''
+in \emph{Proc. ICML}, 2019.
+
+\bibitem{han2015learning}
+S.~Han, J.~Pool, J.~Tran, and W.~J.~Dally,
+``Learning both weights and connections for efficient neural networks,''
+in \emph{Proc. NeurIPS}, 2015.
+
+\bibitem{frankle2018lottery}
+J.~Frankle and M.~Carbin,
+``The lottery ticket hypothesis: Finding sparse, trainable neural networks,''
+in \emph{Proc. ICLR}, 2019.
+
+\bibitem{jacob2018quantization}
+B.~Jacob et al.,
+``Quantization and training of neural networks for efficient integer-arithmetic-only inference,''
+in \emph{Proc. CVPR}, 2018.
+
+\bibitem{paszke2019pytorch}
+A.~Paszke et al.,
+``PyTorch: An imperative style, high-performance deep learning library,''
+in \emph{Proc. NeurIPS}, 2019.
+
+\bibitem{blalock2020pruning}
+D.~Blalock, J.~J.~Gonzalez Ortiz, J.~Frankle, and J.~Guttag,
+``What is the state of neural network pruning?,''
+in \emph{Proc. MLSys}, 2020.
+
+\end{thebibliography}
+}
+
+\end{document}

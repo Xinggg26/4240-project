@@ -1,0 +1,29 @@
+# Trained model weights (regenerable via the notebooks, ~45 MB each)
+*.pt
+*.pth
+*.ckpt
+
+# GTSRB dataset (public, ~617 MB; download separately - see README)
+data/
+GTSRB/
+
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+
+# Python / Jupyter
+__pycache__/
+.ipynb_checkpoints/
+*.pyc
+.venv/
+venv/
+
+# OS files
+.DS_Store
+Thumbs.db
